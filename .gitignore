@@ -221,3 +221,8 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Capstone project
+.env
+.venv/
+__pycache__/
