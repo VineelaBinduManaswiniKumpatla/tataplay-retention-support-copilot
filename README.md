@@ -693,6 +693,8 @@ The file contains subscriber_id, churned, churn_probability and predicted_churn.
 
 The saved model was reloaded and verified to reproduce identical predictions and matching probabilities within numerical tolerance.
 
+The order of model development was stratified data splitting, training-only preprocessing, model training, cross-validation and hyperparameter tuning, validation-based threshold and model selection, and final test evaluation. No test row was used for imputation, scaling, encoding, model training, hyperparameter tuning or threshold selection. The test dataset was reserved exclusively for final performance evaluation and model persistence verification.
+
 ### Part B Conclusion
 
 A leakage-free churn prediction pipeline was successfully developed using engineered recharge features, training-only preprocessing, stratified data splitting, cross-validation and cost-based threshold optimisation.
