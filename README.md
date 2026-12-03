@@ -1,4 +1,3 @@
-# tataplay-retention-support-copilot
 # Tata Play Subscriber Retention & Support Copilot
 
 ## Overview
@@ -14,27 +13,85 @@ The project consists of four connected parts:
 
 ## Reproduce
 
-The project uses Python 3.12.10 and a virtual environment.
+The project uses Python 3.12.10 and a virtual environment. Run the following commands from the repository root in Windows PowerShell. Python 3.12 must be installed.
 
-```bash
-python -m venv .venv
-```
+1. Create a virtual environment:
 
-Activate the virtual environment on Windows PowerShell:
+   ```powershell
+   py -3.12 -m venv .venv
+   ```
 
-```powershell
-.\.venv\Scripts\Activate.ps1
-```
+2. Activate the virtual environment:
 
-Install dependencies and execute the scripts:
+   ```powershell
+   .\.venv\Scripts\Activate.ps1
+   ```
 
-```bash
-pip install -r requirements.txt
-python generate_data.py
-python part_a.py
-python part_b.py
-python part_c.py
-```
+3. Install dependencies:
+
+   ```powershell
+   python -m pip install -r requirements.txt
+   ```
+
+4. Select the offline mock language model:
+
+   ```powershell
+   $env:LLM_MODE = "mock"
+   ```
+
+5. Generate the supplied synthetic data:
+
+   ```powershell
+   python generate_data.py
+   ```
+
+6. Execute Part A:
+
+   ```powershell
+   python part_a.py
+   ```
+
+7. Execute Part B:
+
+   ```powershell
+   python part_b.py
+   ```
+
+8. Execute Part C:
+
+   ```powershell
+   python part_c.py
+   ```
+
+9. Execute Part D:
+
+   ```powershell
+   python part_d.py
+   ```
+
+The first Part D run downloads the free ONNX MiniLM embedding model (approximately 80 MB); subsequent runs can use the local cache. No paid service or API key is required. The supplied generator and mock are used unmodified.
+
+
+### Environment and Library Versions
+
+| Library | Version Used |
+|---|---|
+| Python | 3.12.10 |
+| pandas | 3.1.2 |
+| numpy | 2.5.5 |
+| scikit-learn | 1.9.1 |
+| joblib | 1.6.0 |
+| pydantic | 2.14.4 |
+| langchain-core | 1.8.5 |
+| chromadb | 1.5.9 |
+| requests | 2.34.2 |
+
+Dependency verification using python -m pip check returned "No broken requirements found."
+
+The pandas, numpy and langchain-core versions differ from the supplied reference environment. All reported results reflect the actual execution environment and experimental configurations.
+
+The installed dependency versions are recorded in requirements.txt.
+
 
 ## Part A – Data Foundation
 
@@ -109,14 +166,6 @@ generated: subscribers=2415 recharges_raw=13055 tickets=150 policy_files=5
 The raw data audit identified duplicate records, missing values, inconsistent categorical values, invalid ages, non-numeric recharge amounts and recharge records associated with unknown subscribers.
 
 No missing values were filled, and no raw data was modified during the audit.
-
-## Part B – Churn Prediction
-
-## Part C – Segments and Revenue
-
-## Part D – Support Copilot
-
-## Limitations and Next Steps
 
 ### Task 3: Subscriber Data Cleaning
 
@@ -348,6 +397,8 @@ The final trusted dataset contains 2,400 subscribers, 12,985 recharge transactio
 
 No missing values were imputed during Part A. The cleaned datasets and database provide the foundation for churn prediction, subscriber segmentation, revenue prediction and the AI support copilot in the subsequent parts.
 
+## Part B – Churn Prediction
+
 ### Task 1: Problem Framing
 
 The objective is to predict subscriber churn in April 2026 using subscriber information and recharge history available up to 31 March 2026.
@@ -433,10 +484,12 @@ Including these columns artificially inflated model performance. Removing them p
 A ColumnTransformer was implemented with separate numerical and categorical preprocessing pipelines.
 
 Numerical preprocessing:
+
 - Median imputation.
 - StandardScaler.
 
 Categorical preprocessing:
+
 - Most frequent category imputation.
 - OneHotEncoder with handle_unknown="ignore".
 
@@ -995,3 +1048,315 @@ The spend model was trained on subscribers with observed next-cycle recharge amo
 Part C successfully segmented all 2,400 subscribers into three interpretable business groups, demonstrated multicollinearity and regularisation effects, developed a next-cycle recharge prediction model and ranked the highest-value retention opportunities.
 
 The final retention priority list contains 12 actual churners among the top 15 subscribers, exceeding the minimum requirement of nine. Both required output CSV files were generated successfully.
+
+## Part D – Support Copilot: Prompts, Validation, Retrieval and Retention Briefs
+
+### Task 1 – Reliable LLM Client
+
+A reusable `call_llm()` function uses the supplied deterministic mock by default and the model name `openai/gpt-4o-mini`. The request includes Authorization and Content-Type headers, model, messages, temperature and maximum tokens. The function returns text only on HTTP 200, retries HTTP 429 only (up to three retries, with delays of 0.05, 0.10 and 0.20 seconds), raises immediate errors on HTTP 400, 401 and 404, and prints a warning when `finish_reason` is `length`.
+
+Setting `LLM_MODE=live` selects the optional real endpoint using `requests` and an `OPENROUTER_API_KEY` environment variable. No real API key is embedded in the implementation. All reported experiments used mock mode; live mode was not tested.
+
+#### Client Demonstrations
+
+| Demonstration | Observed Result |
+|---|---|
+| Missing authorization header | HTTP 401 Unauthorized; 1 request |
+| Incorrect endpoint URL | HTTP 404 Not Found; 1 request |
+| max_tokens=3 | finish_reason=length; response: I am |
+| Memory without history | I do not know your name. |
+| Memory with history | Your name is Priya. |
+| Invalid payload | HTTP 400 Bad Request; 1 request |
+| Rate-limit test: successful requests | 30 |
+| Rate-limited responses | 3 |
+| Recovered rate limits | 3 |
+| Total requests in rate-limit test | 33 |
+
+The mock and client statistics were reset before each independent demonstration. The memory test shows that conversation history must be included in the messages payload; the mock does not retain conversational memory between independent requests.
+
+### Task 2 – Ticket Classification and Prompt Engineering
+
+The dataset contains 150 tickets, of which 146 are readable and four are unreadable. Classification was evaluated on the 146 readable tickets only. The four permitted labels are `billing`, `signal`, `plan_change` and `cancellation`.
+
+LangChain ChatPromptTemplate and StrOutputParser were used to compare three system prompts:
+
+- Weak: `TICKET CLASSIFIER` followed by the instruction to classify the customer support ticket.
+- Strong zero-shot: a classifier role, the task, the four allowed labels, and the instruction to reply with only the label.
+- Few-shot: the strong prompt plus all 13 supplied labelled examples from `data/raw/few_shot_examples.csv`, formatted as Ticket and Label pairs.
+
+#### Classification Results
+
+| Prompt | Valid Labels | Correct | Accuracy | Recovered Rate Limits | Total Requests |
+|---|---:|---:|---:|---:|---:|
+| Weak | 0/146 | N/A | N/A | 18 | 164 |
+| Zero-shot | 146/146 | 123 | 84.25% | 18 | 164 |
+| Few-shot | 146/146 | 142 | 97.26% | 18 | 164 |
+
+The weak prompt returned explanatory sentences rather than standalone labels. Few-shot prompting improved accuracy by 13.01 percentage points over zero-shot prompting. The reference classification counts were reproduced exactly.
+
+#### Few-Shot Error Analysis
+
+| Ticket | Actual Category | Predicted Category | Explanation |
+|---|---|---|---|
+| T0041 | plan_change | billing | Previous recharge mentioned alongside the requested plan change |
+| T0094 | cancellation | signal | Cancellation requested because of a picture-freezing issue |
+| T0110 | signal | cancellation | Negated cancellation alongside signal loss |
+| T0136 | signal | cancellation | Negated cancellation alongside signal loss |
+
+Proposed fix: Add instructions and labelled examples that distinguish the primary requested action from background topics and negated intentions. Route genuinely ambiguous multi-intent tickets to clarification or human review.
+
+Chain-of-thought prompting may justify its extra token and processing cost for complex tickets with conflicting intents, negation or multiple dependent decisions. For routine single-intent tickets, direct few-shot classification is preferable because it is simpler and less expensive.
+
+Output: `outputs/ticket_classification.csv` (146 rows, seven columns).
+
+### Task 3 – Validated Structured Extraction
+
+The Pydantic `TicketRecord` model contains four fields:
+
+- subscriber_id: string or null when not mentioned in the ticket.
+- category: billing, signal, plan_change, cancellation or other.
+- urgency: integer between 1 and 5 inclusive.
+- wants_refund: Boolean.
+
+LangChain PydanticOutputParser and JSON syntax checking were used for validation. The original ticket was preserved in conversation history, and invalid responses were retried up to twice using a `VALIDATION ERROR:` message. Records that still failed were marked `manual_review` rather than crashing the extraction run.
+
+#### Validation Demonstrations
+
+| Input | Result | Field | Error Type |
+|---|---|---|---|
+| urgency="3" | Converted to integer 3 | urgency | None |
+| urgency=9 | Rejected | urgency | less_than_equal |
+| category="refund" | Rejected | category | literal_error |
+
+#### Extraction Results
+
+| Metric | Result |
+|---|---:|
+| Total tickets | 150 |
+| Valid on first attempt | 118 |
+| Valid after one retry | 28 |
+| Valid after two retries | 0 |
+| First-attempt failures | 32 |
+| Manual review | 4 |
+| Total validated records | 146 |
+| Final validation success rate | 97.33% |
+| Rate limits recovered | 23 |
+| Successful API requests | 186 |
+| Total API requests | 209 |
+
+The manual-review IDs were T0018, T0059, T0104 and T0141, corresponding to the four unreadable tickets. All extraction reference counts matched exactly. The run completed without crashing.
+
+Example validated record:
+
+```json
+{"ticket_id":"T0001","status":"valid","attempts":1,"record":{"subscriber_id":"TP02169","category":"cancellation","urgency":5,"wants_refund":false},"error":null}
+```
+
+Output: `outputs/ticket_extractions.jsonl` (150 records, including processing status, attempt count, nested extraction and errors where applicable).
+
+### Task 4 – Retrieval-Augmented Policy Assistant
+
+The five supplied policy files were split into fixed-length character chunks of size 400 with an overlap of 60. ChromaDB was configured as an in-memory collection with cosine distance using the built-in ONNXMiniLM_L6_V2 embedding function, which runs all-MiniLM-L6-v2 without PyTorch. Cosine similarity was calculated as one minus cosine distance.
+
+#### Policy Chunk Distribution
+
+| Policy File | Characters | Chunks |
+|---|---:|---:|
+| cancellation_policy.txt | 663 | 2 |
+| plan_change_policy.txt | 751 | 3 |
+| recharge_and_refund_policy.txt | 970 | 3 |
+| retention_offers_policy.txt | 850 | 3 |
+| technical_support_policy.txt | 717 | 2 |
+| Total | 3951 | 13 |
+
+#### Retrieval Evaluation
+
+The evaluation contains 16 questions: 12 answerable and four unanswerable. Three chunks were retrieved for each question.
+
+| Question Topic | Top-1 Similarity | Expected Fact |
+|---|---:|---|
+| Failed recharge refund | 0.6366 | 5 working days |
+| Cash recharge refund | 0.5745 | 10 working days |
+| Wrong subscriber ID | 0.4385 | 24 hours |
+| Automatic payment failure | 0.4531 | twice |
+| Downgrade timing | 0.4919 | next billing cycle |
+| Add-on pack limit | 0.4072 | maximum of 3 |
+| HD box cost | 0.6169 | INR 250 |
+| Long-term subscriber discount | 0.6119 | 15 percent |
+| Consecutive retention offers | 0.4822 | 180 days |
+| Picture freezing | 0.3340 | 2 hours |
+| Premium engineer visit | 0.5398 | 24 hours |
+| Set top box non-return | 0.5757 | INR 1,000 |
+| Cricket final | 0.069392 | Unanswerable |
+| Paneer recipe | -0.046615 | Unanswerable |
+| Student discount | 0.295445 | Unanswerable |
+| International roaming | 0.303702 | Unanswerable |
+| Retrieval Metric | Result |
+|---|---:|
+| Correct policy file in top 3 | 12/12 |
+| Correct fact in top 3 | 12/12 |
+| Minimum answerable similarity | 0.333993 |
+| Maximum answerable similarity | 0.636555 |
+| Maximum unanswerable similarity | 0.303702 |
+| Similarity margin | 0.030291 |
+| Selected rejection threshold | 0.318848 |
+
+The rejection threshold was calculated as the midpoint between the minimum answerable and maximum unanswerable similarities. Questions below the threshold returned the following exact sentence without an LLM request:
+
+> I don't have enough information to answer that.
+
+#### Grounded and Ungrounded Answer Evaluation
+
+The grounded system prompt instructed the model to answer using only retrieved context. The user prompt supplied the three policy chunks with their source filenames and the question. The ungrounded comparison used a basic instruction without retrieved policy context.
+
+| Metric | Result |
+|---|---:|
+| Questions sent to grounded model | 12 |
+| Questions rejected before model call | 4 |
+| Correct answerable responses | 12/12 |
+| Correct fallback responses | 4/4 |
+| Grounded rate limits recovered | 1 |
+| Grounded total API requests | 13 |
+| Overall grounded correct responses | 16/16 |
+| Overall ungrounded correct responses | 0/16 |
+
+For the failed recharge question, the grounded response correctly stated that the amount is returned to the original payment method within five working days. The ungrounded mock instead invented a three-working-day processing time and an INR 500 fee. All four unanswerable questions received the exact fallback without an LLM call.
+
+The observed 100% grounded evaluation accuracy is specific to these 16 synthetic questions and the deterministic mock. It does not establish real-world accuracy.
+
+#### Keyword Retrieval Baseline
+
+The keyword baseline ranks chunks by the number of shared unique lowercase alphabetic words after stopword removal. Ties preserve the original chunk ordering.
+
+| Retrieval Method | Correct Files in Top 3 | Correct Facts in Top 3 |
+|---|---:|---:|
+| Keyword overlap | 10/12 | 6/12 |
+| Semantic embeddings | 12/12 | 12/12 |
+
+The supplied reference reports a keyword baseline of 9/12. Our explicitly stated keyword method produced 10/12 file hits and 6/12 fact hits. These observed values are retained rather than adjusted to match the reference. Semantic retrieval performed better on this paraphrased evaluation set.
+
+#### Chunk Size Comparison
+
+| Chunk Size | Overlap | Chunks | Correct Files in Top 3 | Correct Facts in Top 3 |
+|---:|---:|---:|---:|---:|
+| 400 | 60 | 13 | 12/12 | 12/12 |
+| 200 | 30 | 25 | 12/12 | 11/12 |
+
+The smaller chunks failed to retrieve the expected fact "twice" for the question about automatic payment failures. The 400-character configuration was retained because it retrieved all expected facts with fewer chunks.
+
+Output: `outputs/rag_eval.csv` (16 rows, 18 columns).
+
+### Task 5 – Personalised Retention Briefs
+
+The 15 priority subscribers from Part C were loaded from `retention_priority.csv`. The saved Logistic Regression pipeline was reloaded from `churn_model.joblib`, and the reusable Part B `build_features()` function rebuilt its inputs. All 15 recalculated probabilities matched the saved values exactly, with a maximum absolute difference of 0.0.
+
+Subscriber tenure and failed recharges between 1 October 2025 and 31 March 2026 were retrieved using parameterised SQLite queries. The SQL failed recharge counts matched the rebuilt Part B feature counts.
+
+#### Risk Bands and Offer Rules
+
+| Risk Band | Churn Probability |
+|---|---|
+| High | >= 0.40 |
+| Medium | >= 0.20 and < 0.40 |
+| Low | < 0.20 |
+| Condition | Recommended Offer |
+|---|---|
+| High and at least 3 failed recharges | Auto-renew setup call and 7-day grace extension |
+| High, otherwise tenure at least 12 months | 15% loyalty discount on next three recharges |
+| High, otherwise | Free add-on pack for 2 months |
+| Medium or Low | No retention offer |
+
+The failed-recharge rule takes precedence over the tenure rule. All 15 priority subscribers were High risk. Risk bands are separate from K-Means segment labels and the Part B classification threshold.
+
+For each subscriber, three policy chunks were retrieved using a retention-specific semantic query containing risk band, tenure and failed recharge count. The model received these facts and the retrieved policy context, and returned a JSON object validated against `RetentionBrief` (subscriber_id, risk_band, recommended_action and policy_source). Independent checks confirmed subscriber identity, risk band, policy provenance and exact offer-rule consistency.
+
+#### Validated Retention Recommendations
+
+| Subscriber ID | Risk | Tenure Months | Failed Recharges | Offer |
+|---|---|---:|---:|---|
+| TP00909 | High | 27 | 5 | Auto-renew and grace extension |
+| TP02346 | High | 52 | 4 | Auto-renew and grace extension |
+| TP00798 | High | 13 | 3 | Auto-renew and grace extension |
+| TP02228 | High | 22 | 1 | Loyalty discount |
+| TP00453 | High | 6 | 1 | Free add-on pack |
+| TP00986 | High | 0 | 0 | Free add-on pack |
+| TP02317 | High | 34 | 2 | Loyalty discount |
+| TP01015 | High | 16 | 2 | Loyalty discount |
+| TP00061 | High | 0 | 0 | Free add-on pack |
+| TP00834 | High | 10 | 2 | Free add-on pack |
+| TP00437 | High | 1 | 0 | Free add-on pack |
+| TP01620 | High | 5 | 1 | Free add-on pack |
+| TP01548 | High | 34 | 2 | Loyalty discount |
+| TP00667 | High | 7 | 1 | Free add-on pack |
+| TP02113 | High | 50 | 3 | Auto-renew and grace extension |
+
+All 15 briefs passed validation and cited `retention_offers_policy.txt` from the retrieved context.
+
+#### Offer Distribution
+
+| Offer | Subscribers |
+|---|---:|
+| Free add-on pack for two months | 7 |
+| Auto-renew setup call and seven-day grace extension | 4 |
+| 15% loyalty discount on the next three recharges | 4 |
+| No retention offer | 0 |
+| Total | 15 |
+
+#### Final Verification
+
+| Metric | Result |
+|---|---|
+| Priority subscribers | 15 |
+| Saved model | Logistic Regression |
+| Saved classification threshold | 0.20 |
+| Saved probability match | PASS |
+| Maximum probability difference | 0.0 |
+| SQL feature consistency | PASS |
+| Validated briefs | 15/15 |
+| Offer rule consistency | PASS |
+| Rate limits recovered | 1 |
+| Total API requests | 16 |
+
+Output: `outputs/retention_briefs.jsonl` (15 validated briefs with subscriber facts, risk probabilities, recommended actions, policy sources and validation status).
+
+### Part D Conclusion
+
+The Support Copilot integrates reliable model communication, prompt engineering, validated structured extraction, semantic retrieval, grounded policy answers and personalised retention recommendations. All four required outputs were reported as successfully generated in the completed Part D run:
+
+| Output | Records | Status |
+|---|---:|---|
+| outputs/ticket_classification.csv | 146 | PASS |
+| outputs/ticket_extractions.jsonl | 150 | PASS |
+| outputs/rag_eval.csv | 16 | PASS |
+| outputs/retention_briefs.jsonl | 15 | PASS |
+
+The implementation reproduces the main deterministic checkpoints and connects the preceding analytics and machine learning stages to policy-supported customer retention decisions.
+
+## Limitations and Next Steps
+
+### Limitations
+
+1. **Synthetic data:** Subscriber, recharge and ticket data is artificially generated and may not capture real customer behaviour.
+2. **Single observation window:** The project uses one six-month observation period and one churn month. Seasonal and future-period performance is not established.
+3. **Deterministic mock:** The language-model results reflect a fixed offline mock rather than a real generative model; live-mode behaviour is untested.
+4. **Retrospective priority list:** The top 15 subscribers come from a test dataset with known outcomes. The ranking is a retrospective demonstration, not a prospective intervention experiment.
+5. **Thin retrieval margin:** The answerable/unanswerable similarity separation is only 0.030291. Unseen questions may be accepted or rejected incorrectly.
+6. **Conditional spend predictions:** The regression model is trained on observed next-cycle recharge targets. Its estimates represent potential spending conditional on continued service, not guaranteed revenue.
+7. **Regression and churn split overlap:** Some churn test subscribers may overlap with regression training rows because the models use separate splits. The combined ranking is not a fully independent prospective evaluation.
+8. **Small retrieval evaluation:** Only 16 questions were used, and the rejection threshold was selected on those same questions. Independent calibration and evaluation are required.
+9. **Multi-intent classification:** Four few-shot errors remain because of competing or negated intents. Human review and better intent recognition are needed for complex tickets.
+10. **Offer effectiveness and eligibility:** The briefs follow the prescribed assignment rules, but actual offer history, customer acceptance, retention improvement and realised financial benefits are not established.
+
+### Next Steps
+
+- Validate the models on appropriately anonymised real data across multiple observation periods.
+- Use temporal validation, probability calibration and drift monitoring.
+- Measure the effectiveness and cost of retention offers through controlled experiments.
+- Improve multi-intent classification and human escalation workflows.
+- Evaluate a real language model with independent accuracy, latency, safety and cost measurements.
+- Expand policy questions and calibrate the rejection threshold on separate validation data.
+- Add production monitoring, eligibility checks, access controls, credential management and audit logging.
+
+### Overall Conclusion
+
+The Tata Play Subscriber Retention and Support Copilot combines data cleaning, SQL analytics, cost-sensitive churn prediction, customer segmentation, recharge estimation, revenue-at-risk prioritisation and policy-grounded language-model workflows. It demonstrates an integrated approach to proactive retention and customer support while documenting observed results and their limitations.
