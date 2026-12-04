@@ -69,8 +69,12 @@ The project uses Python 3.12.10 and a virtual environment. Run the following com
    python part_d.py
    ```
 
-The first Part D run downloads the free ONNX MiniLM embedding model (approximately 80 MB); subsequent runs can use the local cache. No paid service or API key is required. The supplied generator and mock are used unmodified.
+Part D uses `llm_client.py` for LLM communication, error handling,
+retries and request tracking. The support copilot implementation
+is contained in `copilot.py`, while `part_d.py` serves as the
+execution entry point.
 
+The first Part D run downloads the free ONNX MiniLM embedding model (approximately 80 MB); subsequent runs can use the local cache. No paid service or API key is required. The supplied generator and mock are used unmodified.
 
 ### Environment and Library Versions
 
