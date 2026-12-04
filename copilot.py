@@ -26,6 +26,554 @@ def format_messages(prompt, **kwargs):
     ]
 
 
+from typing import Literal
+from pydantic import BaseModel
+from langchain_core.output_parsers import PydanticOutputParser
+
+def create_chunks(
+    documents,
+    chunk_size=400,
+    overlap=60
+):
+
+    if not 0 <= overlap < chunk_size:
+
+        raise ValueError(
+            "Invalid chunk size or overlap."
+        )
+
+    chunks = []
+
+    for filename, content in documents.items():
+
+        start = 0
+
+        chunk_number = 0
+
+        while start < len(content):
+
+            end = start + chunk_size
+
+            chunk_text = content[start:end]
+
+            chunks.append({
+                "chunk_id": (
+                    f"{filename}_{chunk_number}"
+                ),
+                "source": filename,
+                "text": chunk_text
+            })
+
+            chunk_number += 1
+
+            if end >= len(content):
+                break
+
+            start = end - overlap
+
+    return chunks
+
+def retrieve_policy(
+    question,
+    collection,
+    top_k=3
+):
+
+    results = collection.query(
+        query_texts=[question],
+        n_results=top_k,
+        include=[
+            "documents",
+            "metadatas",
+            "distances"
+        ]
+    )
+
+    retrieved = []
+
+    for document, metadata, distance in zip(
+
+        results["documents"][0],
+
+        results["metadatas"][0],
+
+        results["distances"][0]
+
+    ):
+
+        retrieved.append({
+            "text": document,
+
+            "source": metadata["source"],
+
+            "similarity": 1 - float(distance)
+        })
+
+    return retrieved
+
+def format_policy_context(retrieved):
+
+    return "\n\n".join(
+        f"[{item['source']}]\n{item['text']}"
+        for item in retrieved
+    )
+
+def assign_risk_band(probability):
+
+    if probability >= 0.40:
+        return "High"
+
+    elif probability >= 0.20:
+        return "Medium"
+
+    return "Low"
+
+class RetentionBrief(BaseModel):
+
+    subscriber_id: str
+
+    risk_band: Literal[
+        "High",
+        "Medium",
+        "Low"
+    ]
+
+    recommended_action: str
+
+    policy_source: str
+
+brief_parser = PydanticOutputParser(
+    pydantic_object=RetentionBrief
+)
+
+def expected_offer(band, tenure, failed):
+
+    if band == "High" and failed >= 3:
+
+        return (
+            "Offer an auto-renew setup call "
+            "and a 7 day grace extension."
+        )
+
+    elif band == "High" and tenure >= 12:
+
+        return (
+            "Offer a loyalty discount of 15 percent "
+            "on the next three recharges."
+        )
+
+    elif band == "High":
+
+        return (
+            "Offer a free add-on pack for 2 months."
+        )
+
+    return (
+        "No retention offer applies; "
+        "keep monitoring the account."
+    )
+
+brief_template = ChatPromptTemplate.from_messages([
+    (
+        "system",
+        "RETENTION BRIEF\n"
+        "You are a subscriber retention assistant. "
+        "Use only the supplied subscriber facts "
+        "and retrieved policy context. "
+        "Recommend the applicable retention action. "
+        "Do not invent offers. "
+        "Return valid JSON only.\n"
+        "{format_instructions}"
+    ),
+    (
+        "human",
+        "subscriber_id: {subscriber_id}\n"
+        "risk_band: {risk_band}\n"
+        "tenure_months: {tenure_months}\n"
+        "failed_recharges_6m: {failed_recharges_6m}\n"
+        "churn_probability: {churn_probability}\n"
+        "POLICY CONTEXT:\n{context}"
+    )
+])
+
+def _prepare_brief_data():
+    """Load saved artifacts and verify subscriber facts and probabilities."""
+    import sqlite3
+    import joblib
+    import numpy as np
+
+    from part_b import build_features
+
+    priority_subscribers = pd.read_csv(
+        "outputs/retention_priority.csv"
+    )
+
+    clean_subscribers = pd.read_csv(
+        "data/clean/subscribers.csv"
+    )
+
+    clean_recharges = pd.read_csv(
+        "data/clean/recharges.csv",
+        parse_dates=["recharge_date"]
+    )
+
+    saved_model_bundle = joblib.load(
+        "outputs/churn_model.joblib"
+    )
+
+    saved_model = saved_model_bundle["model"]
+
+    saved_threshold = saved_model_bundle["threshold"]
+
+    saved_features = saved_model_bundle[
+        "feature_columns"
+    ]
+
+    rebuilt_features = build_features(
+        clean_subscribers,
+        clean_recharges
+    )
+
+    priority_features = priority_subscribers[
+        ["subscriber_id", "churn_probability"]
+    ].merge(
+        rebuilt_features,
+        on="subscriber_id",
+        how="left",
+        validate="one_to_one"
+    )
+
+    recalculated_probabilities = (
+        saved_model.predict_proba(
+            priority_features[saved_features]
+        )[:, 1]
+    )
+
+    probability_match = np.allclose(
+        recalculated_probabilities,
+        priority_features["churn_probability"],
+        rtol=0,
+        atol=1e-12
+    )
+
+    print("\n--- Retention Model Verification ---")
+
+    print("Priority Subscribers:",
+          len(priority_features))
+
+    print("Saved Model:",
+          saved_model_bundle["model_name"])
+
+    print("Saved Threshold:",
+          saved_threshold)
+
+    print("Probability Match:",
+          probability_match)
+
+    print(
+        "Maximum Probability Difference:",
+        np.max(
+            np.abs(
+                recalculated_probabilities
+                - priority_features[
+                    "churn_probability"
+                ].to_numpy()
+            )
+        )
+    )
+
+    assert probability_match
+
+    assert len(priority_features) == 15
+    
+        # ==========================================
+    # Retrieve Subscriber Facts Using SQL
+    # ==========================================
+
+    subscriber_facts_query = """
+        SELECT
+            s.subscriber_id,
+            s.tenure_months,
+
+            COUNT(
+                CASE
+                    WHEN r.status = 'failed'
+                    THEN 1
+                END
+            ) AS failed_recharges_6m
+
+        FROM subscribers AS s
+
+        LEFT JOIN recharges AS r
+            ON s.subscriber_id = r.subscriber_id
+            AND r.recharge_date >= '2025-10-01'
+            AND r.recharge_date <= '2026-03-31'
+
+        WHERE s.subscriber_id = ?
+
+        GROUP BY
+            s.subscriber_id,
+            s.tenure_months
+    """
+
+    subscriber_facts = []
+
+    with sqlite3.connect(
+        "data/tataplay.db"
+    ) as connection:
+
+        for subscriber_id in (
+            priority_subscribers["subscriber_id"]
+        ):
+
+            facts = pd.read_sql_query(
+                subscriber_facts_query,
+                connection,
+                params=(subscriber_id,)
+            )
+
+            assert len(facts) == 1
+
+            subscriber_facts.append(
+                facts.iloc[0].to_dict()
+            )
+
+    subscriber_facts_df = pd.DataFrame(
+        subscriber_facts
+    )
+
+    brief_data = priority_subscribers.merge(
+        subscriber_facts_df,
+        on="subscriber_id",
+        how="left",
+        validate="one_to_one"
+    )
+
+    # Compare SQL counts with rebuilt Part B features
+
+    rebuilt_counts = rebuilt_features.set_index(
+        "subscriber_id"
+    )["n_failed_6m"]
+
+    expected_failed_counts = (
+        brief_data["subscriber_id"]
+        .map(rebuilt_counts)
+    )
+
+    assert np.array_equal(
+        brief_data["failed_recharges_6m"],
+        expected_failed_counts
+    )
+
+    print("\n--- SQL Subscriber Facts ---")
+
+    print(
+        brief_data[
+            [
+                "subscriber_id",
+                "tenure_months",
+                "failed_recharges_6m"
+            ]
+        ].to_string(index=False)
+    )
+
+    print("SQL Feature Consistency: PASSED")
+    brief_data["risk_band"] = (
+        brief_data["churn_probability"]
+        .apply(assign_risk_band)
+    )
+
+    print("\n--- Risk Band Distribution ---")
+
+    print(
+        brief_data["risk_band"].value_counts()
+    )
+
+    return brief_data
+
+
+def _create_brief_policy_collection():
+    """Build the same policy index for standalone brief generation."""
+    from pathlib import Path
+    import chromadb
+    from chromadb.utils.embedding_functions import ONNXMiniLM_L6_V2
+
+    documents = {
+        path.name: path.read_text(encoding="utf-8").strip()
+        for path in sorted(Path("data/policies").glob("*.txt"))
+    }
+    chunks = create_chunks(documents, chunk_size=400, overlap=60)
+    client = chromadb.EphemeralClient()
+    collection = client.create_collection(
+        name="retention_brief_policy",
+        embedding_function=ONNXMiniLM_L6_V2(),
+        metadata={"hnsw:space": "cosine"},
+    )
+    collection.add(
+        ids=[item["chunk_id"] for item in chunks],
+        documents=[item["text"] for item in chunks],
+        metadatas=[{"source": item["source"]} for item in chunks],
+    )
+    return collection
+
+
+def build_brief(subscriber_id, *, brief_data=None, policy_collection=None):
+    """Generate and validate one priority subscriber's retention brief.
+
+    Optional preloaded inputs let the batch reuse its verified data and index.
+    A standalone call needs only a subscriber ID from the priority list.
+    """
+    if brief_data is None:
+        brief_data = _prepare_brief_data()
+    matches = brief_data.loc[brief_data["subscriber_id"] == subscriber_id]
+    if len(matches) != 1:
+        raise ValueError(f"Expected one priority subscriber: {subscriber_id}")
+    subscriber = matches.iloc[0]
+    if policy_collection is None:
+        policy_collection = _create_brief_policy_collection()
+
+    band = subscriber["risk_band"]
+
+    tenure = int(
+        subscriber["tenure_months"]
+    )
+
+    failed = int(
+        subscriber["failed_recharges_6m"]
+    )
+
+    probability = float(
+        subscriber["churn_probability"]
+    )
+
+    # Retrieve relevant policy chunks
+
+    retrieval_query = (
+        f"Retention offers policy for {band} "
+        f"churn risk subscriber with tenure "
+        f"{tenure} months and {failed} failed "
+        "recharges in six months. "
+        "Loyalty discount, free add-on pack, "
+        "auto-renew setup call, grace extension "
+        "and retention offer eligibility."
+    )
+
+    retrieved = retrieve_policy(
+        retrieval_query,
+        policy_collection,
+        top_k=3
+    )
+
+    context = format_policy_context(
+        retrieved
+    )
+
+    messages = format_messages(
+        brief_template,
+
+        subscriber_id=subscriber_id,
+
+        risk_band=band,
+
+        tenure_months=tenure,
+
+        failed_recharges_6m=failed,
+
+        churn_probability=probability,
+
+        context=context,
+
+        format_instructions=(
+            brief_parser
+            .get_format_instructions()
+        )
+    )
+
+    response = call_llm(
+        messages,
+        max_tokens=300
+    )
+
+    # Validate JSON and schema
+
+    json.loads(response)
+
+    brief = brief_parser.invoke(response)
+
+    expected_action = expected_offer(
+        band,
+        tenure,
+        failed
+    )
+
+    retrieved_sources = [
+        item["source"]
+        for item in retrieved
+    ]
+
+    # Consistency checks
+
+    assert brief.subscriber_id == subscriber_id
+
+    assert brief.risk_band == band
+
+    assert brief.policy_source in retrieved_sources
+
+    assert (
+        brief.policy_source
+        == "retention_offers_policy.txt"
+    )
+
+    assert (
+        brief.recommended_action
+        == expected_action
+    ), (
+        f"Incorrect offer for {subscriber_id}: "
+        f"{brief.recommended_action}"
+    )
+
+    assert len(retrieved) == 3
+
+    output_record = {
+        **brief.model_dump(),
+
+        "churn_probability": probability,
+
+        "tenure_months": tenure,
+
+        "failed_recharges_6m": failed,
+
+        "revenue_at_risk_inr": float(
+            subscriber["revenue_at_risk_inr"]
+        ),
+
+        "retrieved_sources": retrieved_sources,
+
+        "validation_status": "passed"
+    }
+
+    print(
+        f"\n{subscriber_id} | "
+        f"Risk: {band} | "
+        f"Tenure: {tenure} | "
+        f"Failed recharges: {failed}"
+    )
+
+    print(
+        "Recommended Action:",
+        brief.recommended_action
+    )
+
+    print(
+        "Policy Source:",
+        brief.policy_source
+    )
+
+    print("Validation: PASSED")
+
+    return output_record
+
+
 def main():
 
     os.makedirs("outputs", exist_ok=True)
@@ -823,48 +1371,6 @@ def main():
     # Text Chunking Function
     # ==========================================
 
-    def create_chunks(
-        documents,
-        chunk_size=400,
-        overlap=60
-    ):
-
-        if not 0 <= overlap < chunk_size:
-
-            raise ValueError(
-                "Invalid chunk size or overlap."
-            )
-
-        chunks = []
-
-        for filename, content in documents.items():
-
-            start = 0
-
-            chunk_number = 0
-
-            while start < len(content):
-
-                end = start + chunk_size
-
-                chunk_text = content[start:end]
-
-                chunks.append({
-                    "chunk_id": (
-                        f"{filename}_{chunk_number}"
-                    ),
-                    "source": filename,
-                    "text": chunk_text
-                })
-
-                chunk_number += 1
-
-                if end >= len(content):
-                    break
-
-                start = end - overlap
-
-        return chunks
 
     policy_chunks = create_chunks(
         policy_documents,
@@ -950,43 +1456,6 @@ def main():
     # Policy Retrieval Function
     # ==========================================
 
-    def retrieve_policy(
-        question,
-        collection,
-        top_k=3
-    ):
-
-        results = collection.query(
-            query_texts=[question],
-            n_results=top_k,
-            include=[
-                "documents",
-                "metadatas",
-                "distances"
-            ]
-        )
-
-        retrieved = []
-
-        for document, metadata, distance in zip(
-
-            results["documents"][0],
-
-            results["metadatas"][0],
-
-            results["distances"][0]
-
-        ):
-
-            retrieved.append({
-                "text": document,
-
-                "source": metadata["source"],
-
-                "similarity": 1 - float(distance)
-            })
-
-        return retrieved
 
     # ==========================================
     # Evaluate All Policy Questions
@@ -1170,12 +1639,6 @@ def main():
         ("human", "{question}")
     ])
 
-    def format_policy_context(retrieved):
-
-        return "\n\n".join(
-            f"[{item['source']}]\n{item['text']}"
-            for item in retrieved
-        )
 
     def answer_policy_question(question):
 
@@ -1594,283 +2057,7 @@ def main():
     # Task 5: Personalised Retention Briefs
     # ==========================================
 
-    import sqlite3
-    import joblib
-    import numpy as np
-
-    from part_b import build_features
-
-    priority_subscribers = pd.read_csv(
-        "outputs/retention_priority.csv"
-    )
-
-    clean_subscribers = pd.read_csv(
-        "data/clean/subscribers.csv"
-    )
-
-    clean_recharges = pd.read_csv(
-        "data/clean/recharges.csv",
-        parse_dates=["recharge_date"]
-    )
-
-    saved_model_bundle = joblib.load(
-        "outputs/churn_model.joblib"
-    )
-
-    saved_model = saved_model_bundle["model"]
-
-    saved_threshold = saved_model_bundle["threshold"]
-
-    saved_features = saved_model_bundle[
-        "feature_columns"
-    ]
-
-    rebuilt_features = build_features(
-        clean_subscribers,
-        clean_recharges
-    )
-
-    priority_features = priority_subscribers[
-        ["subscriber_id", "churn_probability"]
-    ].merge(
-        rebuilt_features,
-        on="subscriber_id",
-        how="left",
-        validate="one_to_one"
-    )
-
-    recalculated_probabilities = (
-        saved_model.predict_proba(
-            priority_features[saved_features]
-        )[:, 1]
-    )
-
-    probability_match = np.allclose(
-        recalculated_probabilities,
-        priority_features["churn_probability"],
-        rtol=0,
-        atol=1e-12
-    )
-
-    print("\n--- Retention Model Verification ---")
-
-    print("Priority Subscribers:",
-          len(priority_features))
-
-    print("Saved Model:",
-          saved_model_bundle["model_name"])
-
-    print("Saved Threshold:",
-          saved_threshold)
-
-    print("Probability Match:",
-          probability_match)
-
-    print(
-        "Maximum Probability Difference:",
-        np.max(
-            np.abs(
-                recalculated_probabilities
-                - priority_features[
-                    "churn_probability"
-                ].to_numpy()
-            )
-        )
-    )
-
-    assert probability_match
-
-    assert len(priority_features) == 15
-    
-        # ==========================================
-    # Retrieve Subscriber Facts Using SQL
-    # ==========================================
-
-    subscriber_facts_query = """
-        SELECT
-            s.subscriber_id,
-            s.tenure_months,
-
-            COUNT(
-                CASE
-                    WHEN r.status = 'failed'
-                    THEN 1
-                END
-            ) AS failed_recharges_6m
-
-        FROM subscribers AS s
-
-        LEFT JOIN recharges AS r
-            ON s.subscriber_id = r.subscriber_id
-            AND r.recharge_date >= '2025-10-01'
-            AND r.recharge_date <= '2026-03-31'
-
-        WHERE s.subscriber_id = ?
-
-        GROUP BY
-            s.subscriber_id,
-            s.tenure_months
-    """
-
-    subscriber_facts = []
-
-    with sqlite3.connect(
-        "data/tataplay.db"
-    ) as connection:
-
-        for subscriber_id in (
-            priority_subscribers["subscriber_id"]
-        ):
-
-            facts = pd.read_sql_query(
-                subscriber_facts_query,
-                connection,
-                params=(subscriber_id,)
-            )
-
-            assert len(facts) == 1
-
-            subscriber_facts.append(
-                facts.iloc[0].to_dict()
-            )
-
-    subscriber_facts_df = pd.DataFrame(
-        subscriber_facts
-    )
-
-    brief_data = priority_subscribers.merge(
-        subscriber_facts_df,
-        on="subscriber_id",
-        how="left",
-        validate="one_to_one"
-    )
-
-    # Compare SQL counts with rebuilt Part B features
-
-    rebuilt_counts = rebuilt_features.set_index(
-        "subscriber_id"
-    )["n_failed_6m"]
-
-    expected_failed_counts = (
-        brief_data["subscriber_id"]
-        .map(rebuilt_counts)
-    )
-
-    assert np.array_equal(
-        brief_data["failed_recharges_6m"],
-        expected_failed_counts
-    )
-
-    print("\n--- SQL Subscriber Facts ---")
-
-    print(
-        brief_data[
-            [
-                "subscriber_id",
-                "tenure_months",
-                "failed_recharges_6m"
-            ]
-        ].to_string(index=False)
-    )
-
-    print("SQL Feature Consistency: PASSED")
-    
-        # ==========================================
-    # Assign Risk Bands
-    # ==========================================
-
-    def assign_risk_band(probability):
-
-        if probability >= 0.40:
-            return "High"
-
-        elif probability >= 0.20:
-            return "Medium"
-
-        return "Low"
-
-    brief_data["risk_band"] = (
-        brief_data["churn_probability"]
-        .apply(assign_risk_band)
-    )
-
-    print("\n--- Risk Band Distribution ---")
-
-    print(
-        brief_data["risk_band"].value_counts()
-    )
-    
-        # ==========================================
-    # Retention Brief Schema
-    # ==========================================
-
-    class RetentionBrief(BaseModel):
-
-        subscriber_id: str
-
-        risk_band: Literal[
-            "High",
-            "Medium",
-            "Low"
-        ]
-
-        recommended_action: str
-
-        policy_source: str
-
-    brief_parser = PydanticOutputParser(
-        pydantic_object=RetentionBrief
-    )
-
-    def expected_offer(band, tenure, failed):
-
-        if band == "High" and failed >= 3:
-
-            return (
-                "Offer an auto-renew setup call "
-                "and a 7 day grace extension."
-            )
-
-        elif band == "High" and tenure >= 12:
-
-            return (
-                "Offer a loyalty discount of 15 percent "
-                "on the next three recharges."
-            )
-
-        elif band == "High":
-
-            return (
-                "Offer a free add-on pack for 2 months."
-            )
-
-        return (
-            "No retention offer applies; "
-            "keep monitoring the account."
-        )
-
-    brief_template = ChatPromptTemplate.from_messages([
-        (
-            "system",
-            "RETENTION BRIEF\n"
-            "You are a subscriber retention assistant. "
-            "Use only the supplied subscriber facts "
-            "and retrieved policy context. "
-            "Recommend the applicable retention action. "
-            "Do not invent offers. "
-            "Return valid JSON only.\n"
-            "{format_instructions}"
-        ),
-        (
-            "human",
-            "subscriber_id: {subscriber_id}\n"
-            "risk_band: {risk_band}\n"
-            "tenure_months: {tenure_months}\n"
-            "failed_recharges_6m: {failed_recharges_6m}\n"
-            "churn_probability: {churn_probability}\n"
-            "POLICY CONTEXT:\n{context}"
-        )
-    ])
+    brief_data = _prepare_brief_data()
     
         # ==========================================
     # Generate Personalised Retention Briefs
@@ -1880,152 +2067,14 @@ def main():
 
     retention_briefs = []
 
-    for _, subscriber in brief_data.iterrows():
-
-        subscriber_id = subscriber["subscriber_id"]
-
-        band = subscriber["risk_band"]
-
-        tenure = int(
-            subscriber["tenure_months"]
-        )
-
-        failed = int(
-            subscriber["failed_recharges_6m"]
-        )
-
-        probability = float(
-            subscriber["churn_probability"]
-        )
-
-        # Retrieve relevant policy chunks
-
-        retrieval_query = (
-            f"Retention offers policy for {band} "
-            f"churn risk subscriber with tenure "
-            f"{tenure} months and {failed} failed "
-            "recharges in six months. "
-            "Loyalty discount, free add-on pack, "
-            "auto-renew setup call, grace extension "
-            "and retention offer eligibility."
-        )
-
-        retrieved = retrieve_policy(
-            retrieval_query,
-            policy_collection,
-            top_k=3
-        )
-
-        context = format_policy_context(
-            retrieved
-        )
-
-        messages = format_messages(
-            brief_template,
-
-            subscriber_id=subscriber_id,
-
-            risk_band=band,
-
-            tenure_months=tenure,
-
-            failed_recharges_6m=failed,
-
-            churn_probability=probability,
-
-            context=context,
-
-            format_instructions=(
-                brief_parser
-                .get_format_instructions()
+    for subscriber_id in brief_data["subscriber_id"]:
+        retention_briefs.append(
+            build_brief(
+                subscriber_id,
+                brief_data=brief_data,
+                policy_collection=policy_collection,
             )
         )
-
-        response = call_llm(
-            messages,
-            max_tokens=300
-        )
-
-        # Validate JSON and schema
-
-        json.loads(response)
-
-        brief = brief_parser.invoke(response)
-
-        expected_action = expected_offer(
-            band,
-            tenure,
-            failed
-        )
-
-        retrieved_sources = [
-            item["source"]
-            for item in retrieved
-        ]
-
-        # Consistency checks
-
-        assert brief.subscriber_id == subscriber_id
-
-        assert brief.risk_band == band
-
-        assert brief.policy_source in retrieved_sources
-
-        assert (
-            brief.policy_source
-            == "retention_offers_policy.txt"
-        )
-
-        assert (
-            brief.recommended_action
-            == expected_action
-        ), (
-            f"Incorrect offer for {subscriber_id}: "
-            f"{brief.recommended_action}"
-        )
-
-        assert len(retrieved) == 3
-
-        output_record = {
-            **brief.model_dump(),
-
-            "churn_probability": probability,
-
-            "tenure_months": tenure,
-
-            "failed_recharges_6m": failed,
-
-            "revenue_at_risk_inr": float(
-                subscriber["revenue_at_risk_inr"]
-            ),
-
-            "retrieved_sources": retrieved_sources,
-
-            "validation_status": "passed"
-        }
-
-        retention_briefs.append(
-            output_record
-        )
-
-        print(
-            f"\n{subscriber_id} | "
-            f"Risk: {band} | "
-            f"Tenure: {tenure} | "
-            f"Failed recharges: {failed}"
-        )
-
-        print(
-            "Recommended Action:",
-            brief.recommended_action
-        )
-
-        print(
-            "Policy Source:",
-            brief.policy_source
-        )
-
-        print("Validation: PASSED")
         
             # ==========================================
     # Save Retention Briefs
